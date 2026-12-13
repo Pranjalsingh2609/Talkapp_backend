@@ -401,18 +401,29 @@ io.on("connection", async (socket) => {
   // Track this socket for the user
   if (!userSockets[socket.userId]) userSockets[socket.userId] = [];
   userSockets[socket.userId].push(socket.id);
-  await redisClient.sadd("onlineUsers", socket.userId);
-  await broadcastOnlineUsers();
 
-  // DELIVER OFFLINE MESSAGES
-  const offlineMessages = await redisClient.lrange(
-    `offline:${socket.userId}`,
-    0,
-    -1,
-  );
-  for (const msg of offlineMessages)
-    socket.emit("receiveMessage", JSON.parse(msg));
-  await redisClient.del(`offline:${socket.userId}`);
+  // Mark the user online and deliver queued messages in the background, so the
+  // event handlers below are registered straight away. (Awaiting here meant a
+  // message sent right after (re)connecting could arrive before "sendMessage"
+  // was being listened for, and was silently lost.)
+  (async () => {
+    try {
+      await redisClient.sadd("onlineUsers", socket.userId);
+      await broadcastOnlineUsers();
+
+      // DELIVER OFFLINE MESSAGES
+      const offlineMessages = await redisClient.lrange(
+        `offline:${socket.userId}`,
+        0,
+        -1,
+      );
+      for (const msg of offlineMessages)
+        socket.emit("receiveMessage", JSON.parse(msg));
+      await redisClient.del(`offline:${socket.userId}`);
+    } catch (err) {
+      logger.error("CONNECT SETUP ERROR:", err);
+    }
+  })();
 
   // SEND MESSAGE
   socket.on(
@@ -698,48 +709,48 @@ io.on("connection", async (socket) => {
   // DISCONNECT
 
   socket.on("disconnect", async () => {
+    const userId = socket.userId;
+
+    /* ---------------- REMOVE SOCKET FROM MEMORY ---------------- */
+    if (userSockets[userId]) {
+      userSockets[userId] = userSockets[userId].filter((sid) => sid !== socket.id);
+      if (userSockets[userId].length === 0) delete userSockets[userId];
+    }
+
+    // Still connected from another tab/device, or already reconnected with a
+    // new socket: the user is still online, so don't mark them offline.
+    if (userSockets[userId]) return;
+
+    // Remove from active calls
+    activeCalls.delete(userId);
+
+    const lastSeen = new Date();
+
+    /* ---------------- REDIS UPDATE (first, so a DB error can't leave a user "online") ---------------- */
     try {
-      const lastSeen = new Date();
-
-      /* ---------------- REMOVE SOCKET FROM MEMORY ---------------- */
-
-      // Remove socket from userSockets
-      if (userSockets[socket.userId]) {
-        userSockets[socket.userId] = userSockets[socket.userId].filter(
-          (sid) => sid !== socket.id,
-        );
-
-        if (userSockets[socket.userId].length === 0) {
-          delete userSockets[socket.userId];
-        }
-      }
-
-      // Remove from active calls
-      activeCalls.delete(socket.userId);
-
-      /* ---------------- DATABASE UPDATE ---------------- */
-
-      await db.query("UPDATE users SET last_seen=$1 WHERE id=$2", [
-        lastSeen,
-        socket.userId,
-      ]);
-
-      /* ---------------- REDIS UPDATE ---------------- */
-
-      await redisClient.srem("onlineUsers", socket.userId);
-
+      await redisClient.srem("onlineUsers", userId);
       await broadcastOnlineUsers();
-
-      /* ---------------- NOTIFY CLIENTS ---------------- */
-
-      io.emit("lastSeen", { userId: socket.userId, time: lastSeen });
+      io.emit("lastSeen", { userId, time: lastSeen });
     } catch (err) {
-      logger.error("DISCONNECT ERROR:", err);
+      logger.error("DISCONNECT REDIS ERROR:", err);
+    }
+
+    /* ---------------- DATABASE UPDATE ---------------- */
+    try {
+      await db.query("UPDATE users SET last_seen=$1 WHERE id=$2", [lastSeen, userId]);
+    } catch (err) {
+      logger.error("DISCONNECT DB ERROR:", err);
     }
   });
 });
 
-/* ================= START SERVER ================= */
+
+// Connected sockets are tracked in memory, so right after a (re)start nobody is
+// connected yet. Clear any users left "online" in Redis from before the restart.
+redisClient
+  .del("onlineUsers")
+  .catch((err) => logger.error("RESET ONLINE USERS ERROR:", err));
+
 const PORT = process.env.PORT || 5000;
 
 server.listen(PORT, () => {
